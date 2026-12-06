@@ -117,12 +117,23 @@ jobs:
         run: |
           terraform plan -no-color -out=tfplan
           terraform show -no-color tfplan > tfplan.txt
+          
+      - name: Upload Terraform Plan to S3
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          PLAN_BUCKET: tfstate-eks-platform-790266024590-ap-south-1
+        run: |
+          set -euo pipefail
 
-      - name: Upload Terraform Plan
-        uses: actions/upload-artifact@v4
-        with:
-          name: terraform-network-plan
-          path: |
-            environments/dev/network/tfplan
-            environments/dev/network/tfplan.txt
-          retention-days: 5
+          PLAN_PATH="plans/network/${GITHUB_RUN_ID}/${GITHUB_SHA}"
+
+          aws s3 cp tfplan \
+            "s3://${PLAN_BUCKET}/${PLAN_PATH}/tfplan" \
+            --sse AES256
+
+          aws s3 cp tfplan.txt \
+            "s3://${PLAN_BUCKET}/${PLAN_PATH}/tfplan.txt" \
+            --sse AES256
+
+          echo "Terraform plan uploaded successfully."
+          echo "S3 location: s3://${PLAN_BUCKET}/${PLAN_PATH}/"
