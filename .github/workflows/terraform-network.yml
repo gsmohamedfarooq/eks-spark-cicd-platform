@@ -76,9 +76,9 @@ jobs:
             Buffer.from(token.split('.')[1], 'base64url').toString()
             );
 
-      core.info(`Issuer: ${payload.iss}`);
-      core.info(`Audience: ${payload.aud}`);
-      core.info(`Subject: ${payload.sub}`);    
+            core.info(`Issuer: ${payload.iss}`);
+            core.info(`Audience: ${payload.aud}`);
+            core.info(`Subject: ${payload.sub}`);    
 
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
