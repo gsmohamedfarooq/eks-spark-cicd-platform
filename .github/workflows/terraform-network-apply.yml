@@ -1,0 +1,222 @@
+
+name: Terraform Network CI/CD
+
+on:
+  pull_request:
+    paths:
+      - "environments/dev/network/**"
+      - "modules/vpc/**"
+      - ".github/workflows/terraform-network.yml"
+      - ".github/workflows/terraform-network-apply.yml"
+
+  push:
+    branches:
+      - main
+    paths:
+      - "environments/dev/network/**"
+      - "modules/vpc/**"
+      - ".github/workflows/terraform-network.yml"
+      - ".github/workflows/terraform-network-apply.yml"
+
+permissions:
+  contents: read
+
+env:
+  TF_VERSION: "1.15.9"
+  TF_WORKING_DIR: "environments/dev/network"
+  PLAN_BUCKET: "tfstate-eks-platform-790266024590-ap-south-1"
+
+jobs:
+  # -----------------------------------------------
+  # 1. Security scan
+  # -----------------------------------------------
+  security:
+    name: Gitleaks Secret Scan
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # -----------------------------------------------
+  # 2. Terraform validation
+  # -----------------------------------------------
+  validate:
+    name: Terraform Format and Validate
+    needs: security
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Format
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init -backend=false -lockfile=readonly
+
+      - name: Terraform Validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate
+
+  # -----------------------------------------------
+  # 3. Terraform Plan
+  # -----------------------------------------------
+  plan:
+    name: Terraform Plan
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: validate
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: GitHubActionsTerraformPlan
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init -lockfile=readonly
+
+      - name: Terraform Plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+
+          terraform plan -no-color -out=tfplan > /dev/null
+          terraform show -no-color tfplan > tfplan.txt
+
+      - name: Upload Terraform Plan to S3
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+
+          PLAN_PATH="plans/network/${GITHUB_RUN_ID}/${GITHUB_SHA}"
+
+          aws s3 cp tfplan \
+            "s3://${PLAN_BUCKET}/${PLAN_PATH}/tfplan" \
+            --sse AES256 \
+            --only-show-errors
+
+          aws s3 cp tfplan.txt \
+            "s3://${PLAN_BUCKET}/${PLAN_PATH}/tfplan.txt" \
+            --sse AES256 \
+            --only-show-errors
+
+          echo "Terraform plan uploaded successfully."
+
+          {
+            echo "## Terraform Plan Ready for Approval"
+            echo ""
+            echo "- Run ID: ${GITHUB_RUN_ID}"
+            echo "- Commit: ${GITHUB_SHA}"
+            echo "- Plan location: s3://${PLAN_BUCKET}/${PLAN_PATH}/"
+            echo ""
+            echo "Review the private S3 tfplan.txt before approving the Apply job."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # -----------------------------------------------
+  # 4. Approval + Terraform Apply
+  # -----------------------------------------------
+  apply:
+    name: Terraform Apply
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    environment:
+      name: terraform-apply
+
+    concurrency:
+      group: terraform-network-dev-apply
+      cancel-in-progress: false
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout planned commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: GitHubActionsTerraformApply
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init -lockfile=readonly
+
+      - name: Download Terraform Plan from S3
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+
+          PLAN_PATH="plans/network/${GITHUB_RUN_ID}/${GITHUB_SHA}"
+
+          aws s3 cp \
+            "s3://${PLAN_BUCKET}/${PLAN_PATH}/tfplan" \
+            tfplan \
+            --only-show-errors
+
+          aws s3 cp \
+            "s3://${PLAN_BUCKET}/${PLAN_PATH}/tfplan.txt" \
+            tfplan.txt \
+            --only-show-errors
+
+          echo "Exact Terraform plan downloaded successfully."
+
+      - name: Terraform Apply
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform apply -no-color tfplan
+
