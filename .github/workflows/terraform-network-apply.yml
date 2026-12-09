@@ -6,7 +6,6 @@ on:
     paths:
       - "environments/dev/network/**"
       - "modules/vpc/**"
-      - ".github/workflows/terraform-network.yml"
       - ".github/workflows/terraform-network-apply.yml"
 
   push:
@@ -15,7 +14,6 @@ on:
     paths:
       - "environments/dev/network/**"
       - "modules/vpc/**"
-      - ".github/workflows/terraform-network.yml"
       - ".github/workflows/terraform-network-apply.yml"
 
   workflow_dispatch:
