@@ -29,6 +29,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: terraform-dev-network
+  cancel-in-progress: false  
+
 env:
   TF_VERSION: "1.15.9"
   TF_WORKING_DIR: "environments/dev/network"
@@ -194,10 +198,6 @@ jobs:
 
     environment:
       name: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'destroy' && 'terraform-destroy' || 'terraform-apply' }}
-
-    concurrency:
-      group: terraform-network-dev-apply
-      cancel-in-progress: false
 
     permissions:
       contents: read
