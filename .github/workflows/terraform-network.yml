@@ -1,4 +1,4 @@
-name: Terraform Network CI/CD
+name: Terraform Network CICD Apply or Destory Job
 
 on:
   pull_request:
