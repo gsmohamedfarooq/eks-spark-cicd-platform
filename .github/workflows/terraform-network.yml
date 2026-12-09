@@ -1,5 +1,4 @@
-
-name: Terraform Network CI
+name: Terraform Network CI/CD
 
 on:
   pull_request:
@@ -16,14 +15,30 @@ on:
       - "modules/vpc/**"
       - ".github/workflows/terraform-network.yml"
 
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Choose Terraform operation"
+        required: true
+        type: choice
+        options:
+          - apply
+          - destroy
+        default: apply
+
 permissions:
   contents: read
 
 env:
   TF_VERSION: "1.15.9"
   TF_WORKING_DIR: "environments/dev/network"
+  PLAN_BUCKET: "tfstate-eks-platform-790266024590-ap-south-1"
 
 jobs:
+
+  # -----------------------------------------------
+  # 1. Security scan
+  # -----------------------------------------------
   security:
     name: Gitleaks Secret Scan
     runs-on: ubuntu-latest
@@ -32,7 +47,7 @@ jobs:
       contents: read
 
     steps:
-      - name: Checkout repository with full history
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -42,8 +57,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  # -----------------------------------------------
+  # 2. Terraform validation
+  # -----------------------------------------------
   validate:
     name: Terraform Format and Validate
+    needs: security
     runs-on: ubuntu-latest
 
     steps:
@@ -66,11 +85,20 @@ jobs:
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: terraform validate
 
+  # -----------------------------------------------
+  # 3. Terraform Plan
+  # -----------------------------------------------
   plan:
     name: Terraform Plan
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: validate
+    if: |
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+
     runs-on: ubuntu-latest
+
+    env:
+      TF_OPERATION: ${{ github.event_name == 'workflow_dispatch' && inputs.operation || 'apply' }}
 
     permissions:
       contents: read
@@ -79,31 +107,20 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: ${{ env.TF_VERSION }}
-      
-      - name: Debug GitHub OIDC Claims
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const token = await core.getIDToken('sts.amazonaws.com');
-            const payload = JSON.parse(
-            Buffer.from(token.split('.')[1], 'base64url').toString()
-            );
-
-            core.info(`Issuer: ${payload.iss}`);
-            core.info(`Audience: ${payload.aud}`);
-            core.info(`Subject: ${payload.sub}`);    
 
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
-          role-session-name: GitHubActionsTerraform
+          role-session-name: GitHubActionsTerraformPlan
 
       - name: Verify AWS Identity
         run: aws sts get-caller-identity
@@ -115,13 +132,21 @@ jobs:
       - name: Terraform Plan
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
-          terraform plan -no-color -out=tfplan
-          terraform show -no-color tfplan > tfplan.txt
-          
+          set -euo pipefail
+
+          if [[ "$TF_OPERATION" == "destroy" ]]; then
+            echo "Generating Terraform DESTROY plan..."
+            terraform plan -destroy -no-color -out=tfplan
+          else
+            echo "Generating Terraform APPLY plan..."
+            terraform plan -no-color -out=tfplan
+          fi
+
+          echo "Displaying saved Terraform plan..."
+          terraform show -no-color tfplan | tee tfplan.txt
+
       - name: Upload Terraform Plan to S3
         working-directory: ${{ env.TF_WORKING_DIR }}
-        env:
-          PLAN_BUCKET: tfstate-eks-platform-790266024590-ap-south-1
         run: |
           set -euo pipefail
 
@@ -129,11 +154,119 @@ jobs:
 
           aws s3 cp tfplan \
             "s3://${PLAN_BUCKET}/${PLAN_PATH}/tfplan" \
-            --sse AES256
+            --sse AES256 \
+            --only-show-errors
 
           aws s3 cp tfplan.txt \
             "s3://${PLAN_BUCKET}/${PLAN_PATH}/tfplan.txt" \
-            --sse AES256
+            --sse AES256 \
+            --only-show-errors
 
           echo "Terraform plan uploaded successfully."
-          echo "S3 location: s3://${PLAN_BUCKET}/${PLAN_PATH}/"
+
+          {
+            echo "## Terraform ${TF_OPERATION^^} Plan Ready"
+            echo ""
+            echo "- Operation: ${TF_OPERATION}"
+            echo "- Run ID: ${GITHUB_RUN_ID}"
+            echo "- Commit: ${GITHUB_SHA}"
+            echo "- S3 location: s3://${PLAN_BUCKET}/${PLAN_PATH}/"
+            echo ""
+            echo "Review the Terraform Plan job logs before approving deployment."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # -----------------------------------------------
+  # 4. Protected approval + Terraform Apply/Destroy
+  # -----------------------------------------------
+  apply:
+    name: Terraform ${{ github.event_name == 'workflow_dispatch' && inputs.operation || 'apply' }}
+    needs: plan
+
+    if: |
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      TF_OPERATION: ${{ github.event_name == 'workflow_dispatch' && inputs.operation || 'apply' }}
+
+    environment:
+      name: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'destroy' && 'terraform-destroy' || 'terraform-apply' }}
+
+    concurrency:
+      group: terraform-network-dev-apply
+      cancel-in-progress: false
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout planned commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: GitHubActionsTerraformApply
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init -lockfile=readonly
+
+      - name: Download Exact Terraform Plan from S3
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+
+          PLAN_PATH="plans/network/${GITHUB_RUN_ID}/${GITHUB_SHA}"
+
+          aws s3 cp \
+            "s3://${PLAN_BUCKET}/${PLAN_PATH}/tfplan" \
+            tfplan \
+            --only-show-errors
+
+          aws s3 cp \
+            "s3://${PLAN_BUCKET}/${PLAN_PATH}/tfplan.txt" \
+            tfplan.txt \
+            --only-show-errors
+
+          echo "Exact Terraform plan downloaded successfully."
+
+      - name: Terraform Apply or Destroy
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$TF_OPERATION" == "destroy" ]]; then
+            echo "Executing approved Terraform DESTROY plan..."
+          else
+            echo "Executing approved Terraform APPLY plan..."
+          fi
+
+          terraform apply -no-color tfplan
+
+      - name: Deployment Result
+        if: success()
+        run: |
+          {
+            echo "## Terraform Deployment Successful"
+            echo ""
+            echo "- Operation: ${TF_OPERATION}"
+            echo "- Commit: ${GITHUB_SHA}"
+            echo "- Run ID: ${GITHUB_RUN_ID}"
+          } >> "$GITHUB_STEP_SUMMARY"
