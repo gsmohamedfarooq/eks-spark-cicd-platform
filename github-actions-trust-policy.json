@@ -1,0 +1,22 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::790266024590:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+          "token.actions.githubusercontent.com:sub": [
+            "repo:gsmohamedfarooq@285312857/eks-spark-cicd-platform@1480822780:ref:refs/heads/main",
+            "repo:gsmohamedfarooq@285312857/eks-spark-cicd-platform@1480822780:environment:terraform-apply",
+	    "repo:gsmohamedfarooq@285312857/eks-spark-cicd-platform@1480822780:environment:terraform-destroy"
+          ]
+        }
+      }
+    }
+  ]
+}
