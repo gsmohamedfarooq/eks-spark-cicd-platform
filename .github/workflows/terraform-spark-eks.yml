@@ -1,0 +1,244 @@
+name: Terraform Spark EKS CI/CD
+
+on:
+  pull_request:
+    paths:
+      - "environments/dev/spark-eks/**"
+      - "modules/iam/**"
+      - "modules/eks/**"
+      - "modules/karpenter/**"
+      - ".github/workflows/terraform-spark-eks.yml"
+
+  push:
+    branches:
+      - master
+    paths:
+      - "environments/dev/spark-eks/**"
+      - "modules/iam/**"
+      - "modules/eks/**"
+      - "modules/karpenter/**"
+      - ".github/workflows/terraform-spark-eks.yml"
+
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Choose Terraform operation"
+        required: true
+        type: choice
+        options:
+          - apply
+          - destroy
+        default: apply
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-dev-spark-eks
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: "1.15.9"
+  TF_WORKING_DIR: "environments/dev/spark-eks"
+  PLAN_BUCKET: "tfstate-eks-platform-790266024590-ap-south-1"
+
+jobs:
+  security:
+    name: Gitleaks Secret Scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  validate:
+    name: Terraform Format and Validate
+    needs: security
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Format
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init -backend=false -lockfile=readonly
+
+      - name: Terraform Validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate
+
+  plan:
+    name: Terraform Spark EKS Plan
+    needs: validate
+    if: |
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-latest
+
+    env:
+      TF_OPERATION: ${{ inputs.operation }}
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: GitHubActionsSparkPlan
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init -lockfile=readonly
+
+      - name: Terraform Plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$TF_OPERATION" == "destroy" ]]; then
+            terraform plan -destroy -no-color -out=tfplan
+          else
+            terraform plan -no-color -out=tfplan
+          fi
+
+          terraform show -no-color tfplan | tee tfplan.txt
+
+      - name: Upload Terraform Plan to S3
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+
+          PLAN_PATH="plans/spark-eks/${GITHUB_RUN_ID}/${GITHUB_SHA}"
+
+          aws s3 cp tfplan \
+            "s3://${PLAN_BUCKET}/${PLAN_PATH}/tfplan" \
+            --sse AES256 --only-show-errors
+
+          aws s3 cp tfplan.txt \
+            "s3://${PLAN_BUCKET}/${PLAN_PATH}/tfplan.txt" \
+            --sse AES256 --only-show-errors
+
+          {
+            echo "## Spark EKS Terraform ${TF_OPERATION^^} Plan"
+            echo ""
+            echo "- Operation: ${TF_OPERATION}"
+            echo "- Commit: ${GITHUB_SHA}"
+            echo "- Run ID: ${GITHUB_RUN_ID}"
+            echo "- Plan: s3://${PLAN_BUCKET}/${PLAN_PATH}/"
+            echo ""
+            echo "Review the plan logs before approving deployment."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  apply:
+    name: Terraform Spark EKS ${{ inputs.operation }}
+    needs: plan
+    if: |
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      TF_OPERATION: ${{ inputs.operation }}
+
+    environment:
+      name: ${{ inputs.operation == 'destroy' && 'terraform-destroy' || 'terraform-apply' }}
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout planned commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: GitHubActionsSparkApply
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init -lockfile=readonly
+
+      - name: Download Exact Terraform Plan from S3
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+
+          PLAN_PATH="plans/spark-eks/${GITHUB_RUN_ID}/${GITHUB_SHA}"
+
+          aws s3 cp \
+            "s3://${PLAN_BUCKET}/${PLAN_PATH}/tfplan" \
+            tfplan --only-show-errors
+
+          aws s3 cp \
+            "s3://${PLAN_BUCKET}/${PLAN_PATH}/tfplan.txt" \
+            tfplan.txt --only-show-errors
+
+      - name: Terraform Apply or Destroy
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+
+          terraform apply -no-color tfplan
+
+      - name: Deployment Result
+        if: success()
+        run: |
+          {
+            echo "## Spark EKS Deployment Successful"
+            echo ""
+            echo "- Operation: ${TF_OPERATION}"
+            echo "- Commit: ${GITHUB_SHA}"
+            echo "- Run ID: ${GITHUB_RUN_ID}"
+          } >> "$GITHUB_STEP_SUMMARY"
