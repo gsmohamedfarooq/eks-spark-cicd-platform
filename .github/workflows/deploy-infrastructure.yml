@@ -1,0 +1,77 @@
+name: Deploy Infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Choose infrastructure operation"
+        required: true
+        type: choice
+        options:
+          - apply
+          - destroy
+        default: apply
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: infrastructure-deployment
+  cancel-in-progress: false
+
+jobs:
+
+  # ==========================================
+  # APPLY: Network -> Spark EKS
+  # ==========================================
+
+  network_apply:
+    name: Apply Network Infrastructure
+    if: inputs.operation == 'apply'
+    uses: ./.github/workflows/terraform-network.yml
+    with:
+      operation: apply
+    permissions:
+      contents: read
+      id-token: write
+    secrets: inherit
+
+  spark_apply:
+    name: Apply Spark EKS
+    needs: network_apply
+    if: inputs.operation == 'apply'
+    uses: ./.github/workflows/terraform-spark-eks.yml
+    with:
+      operation: apply
+    permissions:
+      contents: read
+      id-token: write
+    secrets: inherit
+
+  # ==========================================
+  # DESTROY: Spark EKS -> Network
+  # ==========================================
+
+  spark_destroy:
+    name: Destroy Spark EKS
+    if: inputs.operation == 'destroy'
+    uses: ./.github/workflows/terraform-spark-eks.yml
+    with:
+      operation: destroy
+    permissions:
+      contents: read
+      id-token: write
+    secrets: inherit
+
+  network_destroy:
+    name: Destroy Network Infrastructure
+    needs: spark_destroy
+    if: inputs.operation == 'destroy'
+    uses: ./.github/workflows/terraform-network.yml
+    with:
+      operation: destroy
+    permissions:
+      contents: read
+      id-token: write
+    secrets: inherit
