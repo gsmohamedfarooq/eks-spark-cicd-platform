@@ -182,8 +182,8 @@ data "aws_iam_policy_document" "controller" {
       variable = "iam:PassedToService"
       values   = ["ec2.amazonaws.com"]
     }
-  } 
-     statement {
+  }
+  statement {
     sid    = "AllowInstanceProfileManagement"
     effect = "Allow"
 
@@ -196,8 +196,8 @@ data "aws_iam_policy_document" "controller" {
     ]
 
     resources = ["*"]
-   }
-    statement {
+  }
+  statement {
     sid    = "AllowEKSClusterDiscovery"
     effect = "Allow"
 
@@ -208,7 +208,7 @@ data "aws_iam_policy_document" "controller" {
     resources = [
       "arn:${data.aws_partition.current.partition}:eks:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:cluster/${var.cluster_name}"
     ]
-  } 
+  }
   statement {
     sid    = "AllowInterruptionQueueAccess"
     effect = "Allow"

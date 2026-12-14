@@ -15,7 +15,7 @@ output "interruption_queue_url" {
 
 output "event_rule_arns" {
   description = "Karpenter EventBridge rule ARNs"
-  value       = {
+  value = {
     for name, rule in aws_cloudwatch_event_rule.karpenter :
     name => rule.arn
   }
