@@ -12,3 +12,8 @@ output "public_subnet_cidrs" {
   description = "Public subnet CIDR blocks"
   value       = module.vpc.public_subnet_cidrs
 }
+output "private_subnet_ids" {
+  description = "Private subnet IDs"
+  value       = module.vpc.private_subnet_ids
+}
+
